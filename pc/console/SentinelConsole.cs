@@ -113,6 +113,9 @@ namespace SentinelConsole
         public double buffer_seconds = 0;
         public double cooldown = 30;
         public string exec = "";
+        // 执行方式三态："off"（禁用，命令文本仍保留）/ "cmd" / "ps"。
+        // 默认 "cmd" 兼容旧配置；旧勾选框 exec_enabled:false 会在 Load 迁移成 "off"。
+        public string exec_shell = "cmd";
     }
 
     internal class AppConfig
@@ -157,6 +160,17 @@ namespace SentinelConsole
                     {
                         if (c.absent == null) c.absent = new TriggerProfile();
                         if (c.present == null) c.present = new TriggerProfile();
+                        // ---- 迁移：旧勾选框 exec_enabled:false → 三档开关的 "off" ----
+                        // raw 里 absent/present 各是一个 Dictionary，取其 exec_enabled。
+                        object ab, pr;
+                        Dictionary<string, object> abD = null, prD = null;
+                        if (raw.TryGetValue("absent", out ab) && ab is Dictionary<string, object>) abD = (Dictionary<string, object>)ab;
+                        if (raw.TryGetValue("present", out pr) && pr is Dictionary<string, object>) prD = (Dictionary<string, object>)pr;
+                        object v;
+                        if (abD != null && abD.TryGetValue("exec_enabled", out v) && v is bool && !(bool)v)
+                            c.absent.exec_shell = "off";
+                        if (prD != null && prD.TryGetValue("exec_enabled", out v) && v is bool && !(bool)v)
+                            c.present.exec_shell = "off";
                         Normalize(c.absent);
                         Normalize(c.present);
                         return c;
@@ -231,6 +245,9 @@ namespace SentinelConsole
         private static void Normalize(TriggerProfile p)
         {
             if (p.actions == null || p.actions.Length == 0) p.actions = new[] { "notify" };
+            // 只认 off / ps / cmd，其余（含旧配置反序列化为 null）一律回落 cmd
+            string s = (p.exec_shell ?? "").ToLowerInvariant();
+            p.exec_shell = (s == "off" || s == "ps") ? s : "cmd";
         }
 
         public void Save()
@@ -350,7 +367,8 @@ namespace SentinelConsole
             return true;
         }
 
-        public static void Run(string[] names, string title, string body, double cooldown, string dir = null)
+        public static void Run(string[] names, string title, string body, double cooldown,
+                               string dir = null, string execShell = "cmd")
         {
             foreach (var n in names)
             {
@@ -375,7 +393,7 @@ namespace SentinelConsole
                     default:
                         if (n.StartsWith("exec:"))
                         {
-                            ok = Exec(n.Substring(5), out result);
+                            ok = Exec(n.Substring(5), execShell, out result);
                         }
                         else
                         {
@@ -598,22 +616,48 @@ namespace SentinelConsole
         }
 
         // ---------------- 执行命令 ----------------
-        private static bool Exec(string cmd, out string output)
+        private static bool Exec(string cmd, string shell, out string output)
         {
             output = "";
-            if (DryRun) { output = "dry-run"; return true; }
+            bool ps = string.Equals(shell, "ps", StringComparison.OrdinalIgnoreCase);
+            if (DryRun) { output = "dry-run (" + (ps ? "PS" : "CMD") + ")"; return true; }
             try
             {
-                var psi = new ProcessStartInfo("cmd.exe", "/c " + cmd);
+                ProcessStartInfo psi;
+                if (ps)
+                {
+                    // ★ 用 Base64 -EncodedCommand，不让命令里的引号 / | / > / & 被二次解析。
+                    //   PowerShell 要求 UTF-16LE，C# 的 Encoding.Unicode 正是 UTF-16LE。
+                    string b64 = Convert.ToBase64String(Encoding.Unicode.GetBytes(cmd));
+                    psi = new ProcessStartInfo("powershell.exe",
+                        "-NoProfile -NonInteractive -EncodedCommand " + b64);
+                }
+                else
+                {
+                    psi = new ProcessStartInfo("cmd.exe", "/c " + cmd);
+                }
                 psi.CreateNoWindow = true;
                 psi.UseShellExecute = false;
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
                 using (var p = Process.Start(psi))
                 {
-                    output = p.StandardOutput.ReadToEnd();
+                    // ★ stdout / stderr 都要读：只重定向不读取，输出多了会把管道填满
+                    //   造成死锁（WaitForExit 永远等不到）。
+                    string so = p.StandardOutput.ReadToEnd();
+                    string se = p.StandardError.ReadToEnd();
+                    // ★ 原代码把 WaitForExit 的 bool（是否按时退出）当成「执行成功」，
+                    //   命令返回非 0 也会记成 ok。这里改看真实 ExitCode。
+                    bool exited = p.WaitForExit(20000);
+                    if (!exited)
+                    {
+                        try { p.Kill(); } catch { }
+                        output = "超时(20s)已终止";
+                        return false;
+                    }
+                    output = (so + (string.IsNullOrWhiteSpace(se) ? "" : " [err] " + se)).Trim();
                     if (output.Length > 200) output = output.Substring(0, 200);
-                    return p.WaitForExit(20000);
+                    return p.ExitCode == 0;
                 }
             }
             catch (Exception ex)
@@ -1040,6 +1084,7 @@ namespace SentinelConsole
         {
             public FlatCheck chkNotify, chkLock, chkPause, chkResume;
             public LineField txtExec;
+            public SegmentedControl segShell;
             public NumberField numBuffer, numCooldown;
         }
 
@@ -1168,7 +1213,7 @@ namespace SentinelConsole
                 BackColor = Theme.Background,
                 Margin = new Padding(0, 0, Theme.Space2, 0)
             };
-            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 268));
+            left.RowStyles.Add(new RowStyle(SizeType.Absolute, 300));
             left.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.Controls.Add(left, 0, 0);
 
@@ -1278,7 +1323,10 @@ namespace SentinelConsole
                 ForeColor = Theme.OnSurfaceMuted,
                 Font = new Font(Theme.FontFamily, 8.5f),
                 AutoSize = false,
-                Bounds = new Rectangle(Theme.Space6, 232, 420, 18)
+                // ★ 宽度改用 Anchor 贴右边缘自适应，长设备串不再被裁；
+                //   原来写死 420，SEA-AL10 + 模型 + 后端 一长就被截断。
+                Bounds = new Rectangle(Theme.Space6, 232, 480, 18),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
             hero.Controls.Add(_lblPhone);
 
@@ -1289,7 +1337,8 @@ namespace SentinelConsole
                 ForeColor = Theme.BrandBlue,
                 Font = new Font(Theme.FontFamily, 8.5f, FontStyle.Bold),
                 AutoSize = false,
-                Bounds = new Rectangle(Theme.Space6, 248, 420, 18)
+                Bounds = new Rectangle(Theme.Space6, 248, 480, 18),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
             hero.Controls.Add(_lblPhoneCfg);
 
@@ -1453,16 +1502,15 @@ namespace SentinelConsole
         {
             var host = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5,
+                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4,
                 BackColor = Theme.Surface, Margin = new Padding(0)
             };
             host.RowStyles.Clear();
             host.ColumnStyles.Clear();
             host.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             host.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));   // 勾选框 2x2
-            host.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));   // 执行命令
-            host.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));   // 缓冲
-            host.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));   // 冷却
+            host.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));   // 执行命令（标签+shell+输入框 同一行）
+            host.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));   // 缓冲 + 冷却 同一行
             host.RowStyles.Add(new RowStyle(SizeType.Percent, 100));   // 提示条
 
             // --- 勾选框：2 行 2 列 ---
@@ -1491,40 +1539,68 @@ namespace SentinelConsole
             checks.Controls.Add(p.chkResume, 1, 1);
             host.Controls.Add(checks, 0, 0);
 
-            // --- 执行命令：标签在上，输入框在下 ---
+            // --- 执行命令：一行内放「标签 + Shell 开关 + 输入框」---
+            // ★ 标签、开关、输入框同一行，标签与输入框之间留出固定间距，
+            //   避免旧版「标签在上、输入框在下」挤占两行、行距过小。
             var cmdHost = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2,
+                Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1,
                 BackColor = Theme.Surface, Margin = new Padding(0)
             };
-            cmdHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            cmdHost.RowStyles.Add(new RowStyle(SizeType.Absolute, 16));
+            cmdHost.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 62));   // 标签
+            cmdHost.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));  // OFF/CMD/PS 三档开关
+            cmdHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));   // 输入框
             cmdHost.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            cmdHost.Controls.Add(MakeLabel("执行命令", 0, 0, 200, 16), 0, 0);
+
+            cmdHost.Controls.Add(MakeLabel("执行命令", 0, 0, 62, 26), 0, 0);
+
+            // ★ 三档开关 OFF/CMD/PS，取代原独立勾选框——一个控件表达全部状态，更紧凑。
+            //   固定尺寸，不用 Dock=Fill——否则开关会撑满整行高度，显得巨大。
+            p.segShell = new SegmentedControl
+            {
+                Items = new[] { "OFF", "CMD", "PS" },
+                Size = new Size(144, 26),
+                Margin = new Padding(0, 5, 8, 5)
+            };
+            p.segShell.SelectedChanged += (s, e) => mark();
+            cmdHost.Controls.Add(p.segShell, 1, 0);
+
             p.txtExec = new LineField
             {
-                Placeholder = "taskkill /IM notepad.exe",
+                Placeholder = "例：taskkill /IM notepad.exe",
                 Dock = DockStyle.Fill,
-                Margin = new Padding(0)
+                Margin = new Padding(0, 5, 0, 5)
             };
             p.txtExec.TextChanged += (s, e) => mark();
-            cmdHost.Controls.Add(p.txtExec, 0, 1);
+            // ★ 修复：输入框在【第 2 列、第 0 行】。原来误写成 (0, 2)，
+            //   容器只有 1 行，输入框被丢到不存在的行 → 完全不显示。
+            cmdHost.Controls.Add(p.txtExec, 2, 0);
             host.Controls.Add(cmdHost, 0, 1);
 
-            host.Controls.Add(BuildNumberRow("缓冲", out p.numBuffer, 0, 600), 0, 2);
-            host.Controls.Add(BuildNumberRow("冷却", out p.numCooldown, 0, 3600), 0, 3);
+            // --- 缓冲 + 冷却：同一行左右并排，两块之间留间距 ---
+            var numLine = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
+                BackColor = Theme.Surface, Margin = new Padding(0, 4, 0, 0)
+            };
+            numLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            numLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            numLine.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            numLine.Controls.Add(BuildNumberRow("缓冲", out p.numBuffer, 0, 600), 0, 0);
+            numLine.Controls.Add(BuildNumberRow("冷却", out p.numCooldown, 0, 3600), 1, 0);
             // ★ 这两个数字框以前没订阅：改完既不标「未保存」，也不写进内存，
             //   于是「冷却改成 1 秒」看着改了、实际还在用旧值。这才是根因。
             p.numBuffer.ValueChanged += (s, e) => mark();
             p.numCooldown.ValueChanged += (s, e) => mark();
+            host.Controls.Add(numLine, 0, 2);
 
             var hint = new HintBar
             {
                 Text2 = hintText,
                 Dock = DockStyle.Fill,
-                Margin = new Padding(0, 2, 0, 0)
+                Margin = new Padding(0, 6, 0, 0)
             };
-            host.Controls.Add(hint, 0, 4);
+            host.Controls.Add(hint, 0, 3);
 
             return host;
         }
@@ -1551,22 +1627,30 @@ namespace SentinelConsole
                 BackColor = Theme.Surface,
                 Margin = new Padding(0)
             };
-            host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
-            host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+            host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
+            host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 74));
             host.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             host.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            host.Controls.Add(MakeLabel(label, 0, 0, 88, 18), 0, 0);
+            // ★ 三者用【相同的上下 Margin】+ Dock=Fill，让它们的可见高度与
+            //   垂直中心完全一致（同一条水平中线），不再出现「框高字矮」。
+            var lbl = MakeLabel(label, 0, 0, 48, 18);
+            lbl.Dock = DockStyle.Fill;
+            lbl.Margin = new Padding(0, 4, 0, 4);
+            host.Controls.Add(lbl, 0, 0);
 
             field = new NumberField
             {
                 Minimum = min, Maximum = max, Value = 0,
                 Dock = DockStyle.Fill,
-                Margin = new Padding(0, 2, 0, 0)
+                Margin = new Padding(0, 4, 0, 4)
             };
             host.Controls.Add(field, 1, 0);
 
-            host.Controls.Add(MakeLabel("秒", 0, 0, 24, 18, Theme.OnSurfaceMuted), 2, 0);
+            var unit = MakeLabel("秒", 0, 0, 24, 18, Theme.OnSurfaceMuted);
+            unit.Dock = DockStyle.Fill;
+            unit.Margin = new Padding(0, 4, 0, 4);
+            host.Controls.Add(unit, 2, 0);
             return host;
         }
 
@@ -1778,6 +1862,8 @@ namespace SentinelConsole
             p.chkPause.Checked = acts.Contains("pause");
             p.chkResume.Checked = acts.Contains("resume");
             p.txtExec.Text = cfg.exec ?? "";
+            // 三档映射：off=0 / cmd=1 / ps=2
+            p.segShell.SelectedIndex = ShellToIndex(cfg.exec_shell);
             p.numBuffer.Value = Clamp(p.numBuffer, cfg.buffer_seconds);
             p.numCooldown.Value = Clamp(p.numCooldown, cfg.cooldown);
         }
@@ -1787,6 +1873,22 @@ namespace SentinelConsole
             if (v < n.Minimum) return n.Minimum;
             if (v > n.Maximum) return n.Maximum;
             return (int)v;
+        }
+
+        // 三档开关索引 ↔ 配置值：0=off / 1=cmd / 2=ps
+        private static int ShellToIndex(string shell)
+        {
+            string s = (shell ?? "").ToLowerInvariant();
+            if (s == "off") return 0;
+            if (s == "ps") return 2;
+            return 1;   // cmd 及未知值
+        }
+
+        private static string IndexToShell(int index)
+        {
+            if (index == 0) return "off";
+            if (index == 2) return "ps";
+            return "cmd";
         }
 
         private void SaveConfig()
@@ -1841,6 +1943,7 @@ namespace SentinelConsole
             if (p.chkResume.Checked) acts.Add("resume");
             cfg.actions = acts.ToArray();
             cfg.exec = p.txtExec.Text.Trim();
+            cfg.exec_shell = IndexToShell(p.segShell.SelectedIndex);
             cfg.buffer_seconds = (double)p.numBuffer.Value;
             cfg.cooldown = (double)p.numCooldown.Value;
         }
@@ -1849,8 +1952,10 @@ namespace SentinelConsole
         {
             var names = new List<string>(p.actions ?? new[] { "notify" });
             if (names.Count == 0) names.Add("notify");
-            if (!string.IsNullOrEmpty(p.exec)) names.Add("exec:" + p.exec);
-            Actions.Run(names.ToArray(), title, body, p.cooldown, dir);
+            // ★ off 档跳过、命令非空才执行：OFF 只是禁用，命令文本仍保留供下次启用
+            if (!string.Equals(p.exec_shell, "off", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(p.exec)) names.Add("exec:" + p.exec);
+            Actions.Run(names.ToArray(), title, body, p.cooldown, dir, p.exec_shell);
         }
 
         // ------------------------------------------------------------------ //

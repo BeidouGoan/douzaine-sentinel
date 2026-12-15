@@ -43,6 +43,8 @@ gdi32.GetDIBits.argtypes = [w.HDC, w.HBITMAP, w.UINT, w.UINT,
 gdi32.DeleteObject.argtypes = [w.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [w.HDC]
 user32.ReleaseDC.argtypes = [w.HWND, w.HDC]
+user32.PrintWindow.argtypes = [w.HWND, w.HDC, w.UINT]
+user32.PrintWindow.restype = w.BOOL
 
 hwnd = user32.FindWindowW(None, "斗在呢 · 工位哨兵 · 离座检测")
 if not hwnd:
@@ -76,7 +78,10 @@ src = user32.GetDC(0)
 dst = gdi32.CreateCompatibleDC(src)
 bmp = gdi32.CreateCompatibleBitmap(src, width, height)
 gdi32.SelectObject(dst, bmp)
-gdi32.BitBlt(dst, 0, 0, width, height, src, x, y, 0x00CC0020)
+# ★ 用 PrintWindow 直接抓窗口，不受其它窗口遮挡（WorkBuddy 面板会盖住屏幕 DC）
+ok = user32.PrintWindow(hwnd, dst, 2)   # 2 = PW_RENDERFULLCONTENT
+if not ok:
+    gdi32.BitBlt(dst, 0, 0, width, height, src, x, y, 0x00CC0020)
 
 
 class BIH(ctypes.Structure):

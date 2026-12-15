@@ -460,12 +460,17 @@ SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffe
             _box = new TextBox
             {
                 BorderStyle = BorderStyle.None,
+                // ★ 原生 TextBox 不支持透明背景（会抛 ArgumentException），
+                //   所以填和圆角框【完全同色】的 SurfaceVariant，方形区域与
+                //   外层圆角背景同色、看不出边界。偏移问题靠对称 margin 解决。
                 BackColor = Theme.SurfaceVariant,
                 ForeColor = Theme.OnSurface,
                 Font = new Font(Theme.FontMono, 10f),
                 TextAlign = HorizontalAlignment.Center,
-                Location = new Point(0, 6),
-                Width = 84
+                Dock = DockStyle.Fill,
+                // ★ 上下留 2px，让外层画的圆角边框（y=0 和 y=H-1）露出来，
+                //   否则 TextBox 方形背景会盖住上下边框线、显得背景偏移。
+                Margin = new Padding(2, 2, 2, 2)
             };
             _box.TextChanged += (s, e) =>
             {
@@ -483,10 +488,14 @@ SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffe
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(Parent != null ? Parent.BackColor : Theme.Background);
+            // ★ 背景填充 + 边框用【同一个圆角矩形】，保证深色块与边框严格重合、
+            //   垂直居中。TextBox 背景已设透明，只负责显示数字。
             using (var path = Gfx.RoundRect(
                 new Rectangle(0, 0, Width - 1, Height - 1), Theme.RadiusControl))
-            using (var p = new Pen(Theme.Outline))
-                g.DrawPath(p, path);
+            {
+                using (var b = new SolidBrush(Theme.SurfaceVariant)) g.FillPath(b, path);
+                using (var p = new Pen(Theme.Outline)) g.DrawPath(p, path);
+            }
         }
 
         protected override void OnGotFocus(EventArgs e) { _box.Focus(); base.OnGotFocus(e); }
@@ -499,7 +508,17 @@ SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffe
     {
         private readonly TextBox _box;
 
-        public string Text2 { get { return _box.Text; } set { _box.Text = value; } }
+        // ★ 重写 Text 代理到内部 TextBox：外部代码（CollectProfile / SaveConfig）
+        //   读的是继承来的 .Text，而真正输入发生在 _box.Text。两者若不打通，
+        //   「执行命令」看着粘进去了，读出来却是空串 → exec 永远不触发。
+        //   Text2 保留为别名（手机地址等旧代码在用），二者指向同一份数据。
+        public override string Text
+        {
+            get { return _box == null ? base.Text : _box.Text; }
+            set { if (_box != null) _box.Text = value ?? ""; else base.Text = value; }
+        }
+
+        public string Text2 { get { return Text; } set { Text = value; } }
 
         public string Placeholder { get; set; }
 
